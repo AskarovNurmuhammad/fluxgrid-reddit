@@ -1,0 +1,27 @@
+@import 'tailwindcss';
+
+@keyframes pulse-beam {
+  0%,
+  100% {
+    opacity: 0.92;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.flux-tile-btn {
+  transition:
+    transform 120ms ease,
+    border-color 180ms ease,
+    background-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.flux-tile-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.flux-rotor {
+  transition: transform 170ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
