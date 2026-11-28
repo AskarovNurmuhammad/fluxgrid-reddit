@@ -11,17 +11,27 @@ import type {
 import {
   buildSpoilerFreeShareText,
   generateDailyPuzzle,
+  getDayNumber,
+  getPreviousDayKey,
   getUtcDayKey,
   simulateCircuit,
   type Direction,
   type PuzzleCell,
 } from '../shared/puzzle';
 import { CircuitTile } from './components/CircuitTile';
+import {
+  playCircuitSolved,
+  playHintPing,
+  playNodeLit,
+  playRotateClick,
+} from './lib/sound';
 
 type MoveRecord = {
   index: number;
   prevRotation: Direction;
 };
+
+type BoardMode = 'daily' | 'archive' | 'practice';
 
 function notify(message: string): void {
   try {
@@ -37,12 +47,31 @@ function formatDuration(sec: number): string {
   return `${m}:${s}`;
 }
 
+function getRecentArchiveDays(todayKey: string, count = 6): string[] {
+  const days: string[] = [];
+  let cursor = todayKey;
+  for (let i = 0; i < count; i += 1) {
+    cursor = getPreviousDayKey(cursor);
+    days.push(cursor);
+  }
+  return days;
+}
+
 export const App = () => {
   const todayKey = useMemo(() => getUtcDayKey(), []);
-  const [mode, setMode] = useState<'daily' | 'practice'>('daily');
-  const [practiceCounter, setPracticeCounter] = useState(1);
+  const archiveDays = useMemo(() => getRecentArchiveDays(todayKey, 6), [todayKey]);
 
-  const activeSeedKey = mode === 'daily' ? todayKey : `practice-${todayKey}-${practiceCounter}`;
+  const [mode, setMode] = useState<BoardMode>('daily');
+  const [archiveDayKey, setArchiveDayKey] = useState<string>(archiveDays[0] ?? todayKey);
+  const [practiceCounter, setPracticeCounter] = useState(1);
+  const [muted, setMuted] = useState(false);
+
+  const activeSeedKey =
+    mode === 'daily'
+      ? todayKey
+      : mode === 'archive'
+        ? archiveDayKey
+        : `practice-${todayKey}-${practiceCounter}`;
   const basePuzzle = useMemo(() => generateDailyPuzzle(activeSeedKey), [activeSeedKey]);
 
   const [cells, setCells] = useState<PuzzleCell[]>(() => basePuzzle.cells);
@@ -60,6 +89,8 @@ export const App = () => {
   const [isSharingComment, setIsSharingComment] = useState(false);
 
   const submittedSeedRef = useRef<string | null>(null);
+  const prevLitCountRef = useRef<number>(0);
+  const solvedCardRef = useRef<HTMLElement | null>(null);
 
   const loadBoard = useCallback((puzzleCells: PuzzleCell[]) => {
     setCells(puzzleCells.map((c) => ({ ...c })));
@@ -69,14 +100,20 @@ export const App = () => {
     setHintsUsed(0);
     setHintCellIndex(null);
     setElapsedSec(0);
+    prevLitCountRef.current = simulateCircuit(puzzleCells).litTargetIndices.length;
   }, []);
 
   const switchBoard = useCallback(
-    (nextMode: 'daily' | 'practice', nextCounter: number) => {
+    (nextMode: BoardMode, nextArchiveDay: string, nextCounter: number) => {
       const nextSeed =
-        nextMode === 'daily' ? todayKey : `practice-${todayKey}-${nextCounter}`;
+        nextMode === 'daily'
+          ? todayKey
+          : nextMode === 'archive'
+            ? nextArchiveDay
+            : `practice-${todayKey}-${nextCounter}`;
       const nextPuzzle = generateDailyPuzzle(nextSeed);
       setMode(nextMode);
+      setArchiveDayKey(nextArchiveDay);
       setPracticeCounter(nextCounter);
       submittedSeedRef.current = null;
       loadBoard(nextPuzzle.cells);
@@ -114,6 +151,15 @@ export const App = () => {
       setElapsedSec((prev) => prev + 1);
     }, 1000);
     return () => window.clearInterval(id);
+  }, [simulation.solved]);
+
+  // Smoothly reveal victory card when circuit locks
+  useEffect(() => {
+    if (!simulation.solved) return;
+    const timer = window.setTimeout(() => {
+      solvedCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 180);
+    return () => window.clearTimeout(timer);
   }, [simulation.solved]);
 
   // Persist daily win to Devvit Redis when solved
@@ -181,14 +227,24 @@ export const App = () => {
     const target = cells[idx];
     if (!target || target.locked) return;
 
-    setHistory((prev) => [...prev, { index: idx, prevRotation: target.rotation }]);
-    setCells((prev) =>
-      prev.map((c, i) =>
-        i === idx ? { ...c, rotation: ((c.rotation + 1) % 4) as Direction } : c
-      )
+    const nextCells = cells.map((c, i) =>
+      i === idx ? { ...c, rotation: ((c.rotation + 1) % 4) as Direction } : c
     );
+    const nextSim = simulateCircuit(nextCells);
+    const nextMoves = moves + 1;
+
+    playRotateClick(muted);
+    if (nextSim.solved) {
+      playCircuitSolved(muted, nextMoves <= basePuzzle.par);
+    } else if (nextSim.litTargetIndices.length > prevLitCountRef.current) {
+      playNodeLit(muted, nextSim.litTargetIndices.length);
+    }
+    prevLitCountRef.current = nextSim.litTargetIndices.length;
+
+    setHistory((prev) => [...prev, { index: idx, prevRotation: target.rotation }]);
+    setCells(nextCells);
     setVisualAngles((prev) => prev.map((deg, i) => (i === idx ? deg + 90 : deg)));
-    setMoves((m) => m + 1);
+    setMoves(nextMoves);
     if (hintCellIndex === idx) {
       setHintCellIndex(null);
     }
@@ -197,10 +253,14 @@ export const App = () => {
   const handleUndo = () => {
     if (simulation.solved || history.length === 0) return;
     const last = history[history.length - 1]!;
-    setHistory((prev) => prev.slice(0, -1));
-    setCells((prev) =>
-      prev.map((c, i) => (i === last.index ? { ...c, rotation: last.prevRotation } : c))
+    const nextCells = cells.map((c, i) =>
+      i === last.index ? { ...c, rotation: last.prevRotation } : c
     );
+    prevLitCountRef.current = simulateCircuit(nextCells).litTargetIndices.length;
+
+    playRotateClick(muted);
+    setHistory((prev) => prev.slice(0, -1));
+    setCells(nextCells);
     setVisualAngles((prev) => prev.map((deg, i) => (i === last.index ? deg - 90 : deg)));
     setMoves((m) => Math.max(0, m - 1));
   };
@@ -220,6 +280,7 @@ export const App = () => {
       notify('All path tiles are already aligned!');
       return;
     }
+    playHintPing(muted);
     setHintCellIndex(misaligned.index);
     setHintsUsed((h) => h + 1);
     notify(`Hint: Try rotating row ${misaligned.row + 1}, col ${misaligned.col + 1}`);
@@ -233,7 +294,7 @@ export const App = () => {
     const streak = serverState?.streak ?? 1;
 
     return buildSpoilerFreeShareText({
-      dayNumber: basePuzzle.dayNumber,
+      dayNumber: mode === 'archive' ? getDayNumber(archiveDayKey) : basePuzzle.dayNumber,
       moves: finalMoves,
       par: basePuzzle.par,
       elapsedSec: finalElapsed,
@@ -245,6 +306,7 @@ export const App = () => {
   }, [
     serverState,
     mode,
+    archiveDayKey,
     moves,
     elapsedSec,
     basePuzzle.dayNumber,
@@ -294,21 +356,25 @@ export const App = () => {
   const community = serverState?.community;
   const username = serverState?.username ?? 'player';
   const streak = serverState?.streak ?? 0;
+  const headerTitle =
+    mode === 'daily'
+      ? `FluxGrid Daily #${basePuzzle.dayNumber}`
+      : mode === 'archive'
+        ? `Archive #${getDayNumber(archiveDayKey)}`
+        : `Practice #${practiceCounter}`;
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center px-3 py-4 sm:px-5">
-      <div className="w-full max-w-lg flex flex-col gap-3">
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center px-3 py-3 sm:px-5">
+      <div className="w-full max-w-lg flex flex-col gap-2.5">
         {/* Top Bar */}
-        <header className="flex items-center justify-between gap-2 bg-slate-900/90 border border-slate-800 rounded-2xl px-3.5 py-2.5">
-          <div className="flex items-center gap-2.5">
+        <header className="flex items-center justify-between gap-2 bg-slate-900/90 border border-slate-800 rounded-2xl px-3 py-2">
+          <div className="flex items-center gap-2">
             <div className="w-8 h-8 rounded-lg bg-[#ff5414] flex items-center justify-center font-bold text-white shadow-sm">
               ⚡
             </div>
             <div>
               <div className="text-sm font-extrabold tracking-tight text-white leading-tight">
-                {mode === 'daily'
-                  ? `FluxGrid Daily #${basePuzzle.dayNumber}`
-                  : `Practice Board #${practiceCounter}`}
+                {headerTitle}
               </div>
               <div className="text-[11px] text-slate-400">
                 u/{username} · {streak > 0 ? `🔥 ${streak}d streak` : 'New streak awaits'}
@@ -316,33 +382,80 @@ export const App = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => switchBoard('daily', practiceCounter)}
-              className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer transition ${
-                mode === 'daily' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-white'
-              }`}
+              onClick={() => setMuted((m) => !m)}
+              title={muted ? 'Unmute sound effects' : 'Mute sound effects'}
+              aria-label={muted ? 'Unmute sound effects' : 'Mute sound effects'}
+              className="w-7 h-7 rounded-lg bg-slate-950 border border-slate-800 text-xs flex items-center justify-center text-slate-300 hover:text-white cursor-pointer"
             >
-              Daily
+              {muted ? '🔇' : '🔊'}
             </button>
-            <button
-              type="button"
-              onClick={() => switchBoard('practice', practiceCounter)}
-              className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer transition ${
-                mode === 'practice'
-                  ? 'bg-slate-800 text-white'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Practice
-            </button>
+
+            <div className="flex items-center gap-0.5 bg-slate-950 p-0.5 rounded-xl border border-slate-800">
+              <button
+                type="button"
+                onClick={() => switchBoard('daily', archiveDayKey, practiceCounter)}
+                className={`px-2 py-1 rounded-lg text-[11px] font-semibold cursor-pointer transition ${
+                  mode === 'daily' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Daily
+              </button>
+              <button
+                type="button"
+                onClick={() => switchBoard('archive', archiveDayKey, practiceCounter)}
+                className={`px-2 py-1 rounded-lg text-[11px] font-semibold cursor-pointer transition ${
+                  mode === 'archive' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Archive
+              </button>
+              <button
+                type="button"
+                onClick={() => switchBoard('practice', archiveDayKey, practiceCounter)}
+                className={`px-2 py-1 rounded-lg text-[11px] font-semibold cursor-pointer transition ${
+                  mode === 'practice'
+                    ? 'bg-slate-800 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Practice
+              </button>
+            </div>
           </div>
         </header>
 
+        {/* Archive Day Picker */}
+        {mode === 'archive' && (
+          <div className="flex items-center justify-between gap-2 bg-slate-900/70 border border-slate-800 rounded-xl px-3 py-1.5 text-xs">
+            <span className="text-slate-400 font-medium">Past Daily Circuits:</span>
+            <div className="flex items-center gap-1 overflow-x-auto">
+              {archiveDays.map((d) => {
+                const num = getDayNumber(d);
+                return (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => switchBoard('archive', d, practiceCounter)}
+                    className={`px-2 py-0.5 rounded-md font-mono text-[11px] cursor-pointer ${
+                      archiveDayKey === d
+                        ? 'bg-orange-500 text-white font-bold'
+                        : 'bg-slate-950 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    #{num}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* HUD Bar */}
         <div className="grid grid-cols-3 gap-2 text-center">
-          <div className="bg-slate-900/80 border border-slate-800 rounded-xl py-2 px-2">
+          <div className="bg-slate-900/80 border border-slate-800 rounded-xl py-1.5 px-2">
             <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
               Nodes Lit
             </div>
@@ -355,14 +468,14 @@ export const App = () => {
             </div>
           </div>
 
-          <div className="bg-slate-900/80 border border-slate-800 rounded-xl py-2 px-2">
+          <div className="bg-slate-900/80 border border-slate-800 rounded-xl py-1.5 px-2">
             <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
               Moves (Par {basePuzzle.par})
             </div>
             <div className="text-base font-extrabold mt-0.5 text-white">{moves}</div>
           </div>
 
-          <div className="bg-slate-900/80 border border-slate-800 rounded-xl py-2 px-2">
+          <div className="bg-slate-900/80 border border-slate-800 rounded-xl py-1.5 px-2">
             <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
               Time
             </div>
@@ -374,13 +487,13 @@ export const App = () => {
 
         {/* Interactive 5x5 Circuit Board */}
         <div
-          className={`p-3 rounded-2xl border transition-colors ${
+          className={`p-2.5 rounded-2xl border transition-colors ${
             simulation.solved
               ? 'bg-emerald-950/20 border-emerald-500/60 shadow-lg shadow-emerald-950/40'
               : 'bg-slate-900/70 border-slate-800'
           }`}
         >
-          <div className="grid grid-cols-5 gap-2">
+          <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
             {cells.map((cell) => (
               <CircuitTile
                 key={`${activeSeedKey}-${cell.index}`}
@@ -426,7 +539,7 @@ export const App = () => {
           {mode === 'practice' && (
             <button
               type="button"
-              onClick={() => switchBoard('practice', practiceCounter + 1)}
+              onClick={() => switchBoard('practice', archiveDayKey, practiceCounter + 1)}
               className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-bold text-white cursor-pointer"
             >
               Next Board →
@@ -436,8 +549,11 @@ export const App = () => {
 
         {/* Solved Summary + Reddit Community Card */}
         {simulation.solved && (
-          <section className="bg-slate-900 border border-emerald-500/40 rounded-2xl p-4 flex flex-col gap-3">
-            <div className="flex items-center justify-between">
+          <section
+            ref={solvedCardRef}
+            className="bg-slate-900 border border-emerald-500/40 rounded-2xl p-3.5 flex flex-col gap-3"
+          >
+            <div className="flex items-center justify-between gap-2">
               <div>
                 <h2 className="text-base font-extrabold text-emerald-400">
                   {moves <= basePuzzle.par ? '⭐ Circuit Locked On Par!' : '✅ All 3 Nodes Powered!'}
@@ -450,15 +566,19 @@ export const App = () => {
               </div>
               <button
                 type="button"
-                onClick={() => switchBoard('practice', practiceCounter + 1)}
+                onClick={() => switchBoard('practice', archiveDayKey, practiceCounter + 1)}
                 className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white cursor-pointer"
               >
                 Play Practice
               </button>
             </div>
 
-            {mode === 'daily' && (
-              <div className="flex flex-wrap gap-2">
+            <pre className="bg-slate-950/80 border border-slate-800 rounded-xl p-2.5 text-[11px] leading-relaxed font-mono text-slate-200 whitespace-pre-wrap">
+              {shareText}
+            </pre>
+
+            <div className="flex flex-wrap gap-2">
+              {mode === 'daily' && (
                 <button
                   type="button"
                   disabled={hasShared || isSharingComment}
@@ -471,18 +591,18 @@ export const App = () => {
                       ? 'Posting...'
                       : '💬 Post Score to Comments'}
                 </button>
-                <button
-                  type="button"
-                  onClick={handleCopyShare}
-                  className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold cursor-pointer"
-                >
-                  📋 Copy Grid
-                </button>
-              </div>
-            )}
+              )}
+              <button
+                type="button"
+                onClick={handleCopyShare}
+                className="flex-1 py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold cursor-pointer"
+              >
+                📋 Copy Grid
+              </button>
+            </div>
 
             {community && community.totalSolvers > 0 && mode === 'daily' && (
-              <div className="border-t border-slate-800 pt-3 flex flex-col gap-2">
+              <div className="border-t border-slate-800 pt-2.5 flex flex-col gap-2">
                 <div className="flex items-center justify-between text-xs text-slate-400">
                   <span>
                     Community Solvers: <strong className="text-white">{community.totalSolvers}</strong>
