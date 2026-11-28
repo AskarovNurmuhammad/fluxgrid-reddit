@@ -7,11 +7,11 @@ A deterministic daily 5×5 energy-relay puzzle built for Reddit Interactive Post
 1. Every day at `00:00 UTC`, all players receive the exact same **5×5 FluxGrid puzzle** with a **Power Source** (`⚡`) and **3 Target Nodes**.
 2. Tap or click any rotatable conduit tile to rotate it **90° clockwise**.
 3. Route the glowing energy beam from `⚡` to **all 3 Target Nodes simultaneously** in as few moves as possible (beat or match **Par**!).
-4. Use **Undo**, **Hint**, or **Reset** anytime while solving.
+4. Use **Undo**, **Hint**, **Reset**, or toggle synthesized **Web Audio SFX** (`🔊`/`🔇`) anytime while solving.
 5. Once solved:
    - Your daily **streak** (`🔥`), **percentile**, and **fastest-engineer leaderboard** are saved via Devvit Redis.
-   - Click **Post Score to Comments** to share your spoiler-free 5×5 emoji grid directly in the Reddit post comments.
-   - Switch to **Practice** mode to play unlimited procedural circuits anytime.
+   - Preview your spoiler-free 5×5 emoji grid and click **Post Score to Comments** to share directly in the Reddit post comments.
+   - Switch to **Archive** (past 6 days of daily boards) or **Practice** mode to play unlimited procedural circuits anytime.
 
 ## Architecture
 
